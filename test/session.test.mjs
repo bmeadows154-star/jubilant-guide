@@ -5,6 +5,7 @@ import { createApp } from '../server/app.mjs';
 
 const ORIGIN = 'http://localhost:3000';
 const KEY = 'test-server-only-key';
+const PASSWORD = 'test-seed-password';
 
 const okSession = () =>
   new Response(
@@ -43,7 +44,13 @@ async function startServer(options = {}) {
       calls.push({ url, init });
       return okSession();
     });
-  const { app } = createApp({ websiteOrigin: ORIGIN, apiKey: KEY, fetchImpl });
+  const { app } = createApp({
+    websiteOrigin: ORIGIN,
+    apiKey: KEY,
+    fetchImpl,
+    seedPassword: PASSWORD,
+    ...options.appOptions,
+  });
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   const { port } = server.address();
@@ -54,12 +61,12 @@ async function startServer(options = {}) {
   };
 }
 
-async function signIn(base) {
+async function signIn(base, { email = 'demo@jubilant.local', password = PASSWORD } = {}) {
   const jar = createJar();
   const response = await fetch(`${base}/api/login`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
-    body: JSON.stringify({ email: 'demo@jubilant.local', password: 'jubilant-demo-pass' }),
+    body: JSON.stringify({ email, password }),
   });
   assert.equal(response.status, 200);
   jar.store(response);
@@ -72,6 +79,10 @@ function sessionRequest(base, jar, { origin = ORIGIN, csrf = true } = {}) {
   if (csrf && jar) headers['X-CSRF-Token'] = jar.get('chat_csrf');
   return fetch(`${base}/api/autocomplete-session`, { method: 'POST', headers });
 }
+
+test('refuses to start without a seed password', () => {
+  assert.throws(() => createApp({ websiteOrigin: ORIGIN, apiKey: KEY }), /seedPassword/);
+});
 
 test('rejects a signed-out caller with 401', async () => {
   const server = await startServer();
@@ -108,6 +119,7 @@ test('accepts an extra configured app origin but keeps using the upstream origin
     websiteOrigin: ORIGIN,
     appOrigins: `${ORIGIN},https://preview.example.test`,
     apiKey: KEY,
+    seedPassword: PASSWORD,
     fetchImpl,
   });
   const server = app.listen(0, '127.0.0.1');
@@ -211,7 +223,7 @@ test('rejects an invalid upstream payload with 502', async () => {
 });
 
 test('session route reports 503 when no server key is configured', async () => {
-  const { app } = createApp({ websiteOrigin: ORIGIN, apiKey: undefined });
+  const { app } = createApp({ websiteOrigin: ORIGIN, apiKey: undefined, seedPassword: PASSWORD });
   const server = app.listen(0, '127.0.0.1');
   await new Promise((resolve) => server.once('listening', resolve));
   const { port } = server.address();
@@ -250,6 +262,102 @@ test('chat requires a session and answers the signed-in user', async () => {
     assert.equal(allowed.status, 200);
     assert.deepEqual(await allowed.json(), { reply: 'You said: Hello' });
     assert.equal(await allowed.headers.get('cache-control'), 'no-store');
+  } finally {
+    await server.close();
+  }
+});
+
+test('throttles repeated failed sign-ins', async () => {
+  const server = await startServer();
+  try {
+    const statuses = [];
+    for (let attempt = 0; attempt < 12; attempt += 1) {
+      const response = await fetch(`${server.base}/api/login`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+        body: JSON.stringify({ email: 'demo@jubilant.local', password: `guess-${attempt}` }),
+      });
+      statuses.push(response.status);
+    }
+    assert.deepEqual(statuses.slice(0, 10), Array(10).fill(401));
+    assert.deepEqual(statuses.slice(10), [429, 429]);
+
+    // The throttle also stops a correct password until the window resets.
+    const throttled = await fetch(`${server.base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+      body: JSON.stringify({ email: 'demo@jubilant.local', password: PASSWORD }),
+    });
+    assert.equal(throttled.status, 429);
+    assert.deepEqual(await throttled.json(), { error: 'too_many_attempts' });
+  } finally {
+    await server.close();
+  }
+});
+
+test('answers unknown accounts as slowly as known ones', async () => {
+  const server = await startServer();
+  const attempt = async (email) => {
+    const startedAt = process.hrtime.bigint();
+    const response = await fetch(`${server.base}/api/login`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Origin: ORIGIN },
+      body: JSON.stringify({ email, password: 'wrong-password' }),
+    });
+    assert.equal(response.status, 401);
+    return Number(process.hrtime.bigint() - startedAt) / 1e6;
+  };
+  try {
+    const known = [];
+    const unknown = [];
+    for (let i = 0; i < 3; i += 1) {
+      known.push(await attempt(`demo+${i}@jubilant.local`));
+      unknown.push(await attempt(`nobody+${i}@jubilant.local`));
+    }
+    const average = (samples) => samples.reduce((sum, value) => sum + value, 0) / samples.length;
+    // Both paths run one scrypt comparison, so the unknown account cannot be
+    // spotted by being an order of magnitude faster (it used to be ~24x faster).
+    assert.ok(
+      average(unknown) >= average(known) * 0.5,
+      `unknown ${average(unknown).toFixed(1)}ms vs known ${average(known).toFixed(1)}ms`,
+    );
+  } finally {
+    await server.close();
+  }
+});
+
+test('reaps expired sessions when a new one starts', async () => {
+  const { app, sessions } = createApp({
+    websiteOrigin: ORIGIN,
+    apiKey: KEY,
+    seedPassword: PASSWORD,
+    sessionTtlMs: 25,
+  });
+  const server = app.listen(0, '127.0.0.1');
+  await new Promise((resolve) => server.once('listening', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  try {
+    const first = await signIn(base);
+    const firstSid = first.get('chat_sid');
+    assert.equal(sessions.size, 1);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    await signIn(base);
+    assert.equal(sessions.size, 1);
+    assert.equal(sessions.has(firstSid), false);
+  } finally {
+    await new Promise((resolve) => server.close(resolve));
+  }
+});
+
+test('treats a malformed cookie as signed out instead of failing', async () => {
+  const server = await startServer();
+  try {
+    for (const cookie of ['chat_sid=%zz', 'chat_sid=%', 'chat_sid=%E0%A4%A; chat_csrf=ok']) {
+      const response = await fetch(`${server.base}/api/me`, { headers: { Cookie: cookie } });
+      assert.equal(response.status, 401);
+      assert.equal(response.headers.get('content-type')?.includes('application/json'), true);
+      assert.deepEqual(await response.json(), { error: 'sign_in_required' });
+    }
   } finally {
     await server.close();
   }

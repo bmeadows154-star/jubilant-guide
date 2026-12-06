@@ -6,9 +6,12 @@ import path from 'node:path';
 const SESSION_COOKIE = 'chat_sid';
 const CSRF_COOKIE = 'chat_csrf';
 const SESSION_TTL_MS = 8 * 60 * 60 * 1000;
+const SESSION_SWEEP_MS = 60 * 1000;
 const UPSTREAM_TIMEOUT_MS = 5000;
 const RATE_LIMIT_MAX = 30;
 const RATE_LIMIT_WINDOW_MS = 60 * 1000;
+const LOGIN_RATE_LIMIT_MAX = 10;
+const LOGIN_RATE_LIMIT_WINDOW_MS = 15 * 60 * 1000;
 
 const AUTocomplete_SESSION_URL = 'https://autocomplete.dev/v1/browser-sessions';
 
@@ -35,7 +38,15 @@ function parseCookies(header) {
     if (index === -1) continue;
     const name = part.slice(0, index).trim();
     if (!name) continue;
-    cookies[name] = decodeURIComponent(part.slice(index + 1).trim());
+    const raw = part.slice(index + 1).trim();
+    let value = raw;
+    try {
+      value = decodeURIComponent(raw);
+    } catch {
+      // A malformed escape is just a cookie that will not match any session.
+      value = raw;
+    }
+    cookies[name] = value;
   }
   return cookies;
 }
@@ -48,9 +59,13 @@ export function createApp({
   apiKey,
   fetchImpl = globalThis.fetch,
   seedEmail = 'demo@jubilant.local',
-  seedPassword = 'jubilant-demo-pass',
+  seedPassword,
+  sessionTtlMs = SESSION_TTL_MS,
 } = {}) {
   if (!websiteOrigin) throw new Error('createApp requires websiteOrigin');
+  // No built-in password: the seeded account must be given a secret from the
+  // server environment, otherwise the demo credentials are public knowledge.
+  if (!seedPassword) throw new Error('createApp requires seedPassword');
 
   // Origins allowed to call this app's own API. The Autocomplete upstream origin
   // stays `websiteOrigin`, which must be the approved one.
@@ -63,12 +78,31 @@ export function createApp({
 
   const app = express();
   const users = new Map([[seedEmail.toLowerCase(), createUser('usr_1', seedEmail, seedPassword)]]);
+  // Verified against for unknown emails so a bad login costs the same work
+  // whether or not the account exists.
+  const decoyUser = createUser('usr_decoy', 'decoy@invalid', randomBytes(32).toString('hex'));
   const sessions = new Map();
   const rateBuckets = new Map();
+  const loginAttempts = new Map();
   const secureCookies = websiteOrigin.startsWith('https:');
 
   app.disable('x-powered-by');
   app.use(express.json({ limit: '16kb' }));
+
+  const reapExpired = (now = Date.now()) => {
+    for (const [sid, session] of sessions) {
+      if (session.expiresAt <= now) sessions.delete(sid);
+    }
+    for (const [key, bucket] of rateBuckets) {
+      if (bucket.resetAt <= now) rateBuckets.delete(key);
+    }
+    for (const [key, bucket] of loginAttempts) {
+      if (bucket.resetAt <= now) loginAttempts.delete(key);
+    }
+  };
+
+  const sweepTimer = setInterval(reapExpired, SESSION_SWEEP_MS);
+  sweepTimer.unref?.();
 
   const currentUser = (req) => {
     const sid = parseCookies(req.headers.cookie)[SESSION_COOKIE];
@@ -112,10 +146,24 @@ export function createApp({
     next();
   };
 
+  // Counts failed sign-in attempts per client and account so guessing is slow
+  // even though the password check itself is deliberately expensive.
+  const countLoginAttempt = (key) => {
+    const now = Date.now();
+    const bucket = loginAttempts.get(key);
+    if (!bucket || bucket.resetAt <= now) {
+      loginAttempts.set(key, { count: 1, resetAt: now + LOGIN_RATE_LIMIT_WINDOW_MS });
+      return false;
+    }
+    bucket.count += 1;
+    return bucket.count > LOGIN_RATE_LIMIT_MAX;
+  };
+
   const startSession = (res, userId) => {
+    reapExpired();
     const sid = randomBytes(32).toString('hex');
     const csrf = randomBytes(32).toString('hex');
-    sessions.set(sid, { userId, expiresAt: Date.now() + SESSION_TTL_MS });
+    sessions.set(sid, { userId, expiresAt: Date.now() + sessionTtlMs });
     res.cookie(SESSION_COOKIE, sid, {
       httpOnly: true,
       sameSite: 'strict',
@@ -140,13 +188,22 @@ export function createApp({
   app.post('/api/login', requireSameOrigin, (req, res) => {
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
+    const attemptKey = `${req.ip}|${email}`;
+
+    res.set('Cache-Control', 'no-store');
+    if (countLoginAttempt(attemptKey)) {
+      return res.status(429).json({ error: 'too_many_attempts' });
+    }
+
     const user = users.get(email);
-    if (!user || !passwordMatches(user, password)) {
-      res.set('Cache-Control', 'no-store');
+    // Always pay for a full hash comparison, so a miss takes as long as a hit.
+    const matched = passwordMatches(user ?? decoyUser, password);
+    if (!user || !matched) {
       return res.status(401).json({ error: 'invalid_credentials' });
     }
+
+    loginAttempts.delete(attemptKey);
     startSession(res, user.id);
-    res.set('Cache-Control', 'no-store');
     return res.json({ user: publicUser(user) });
   });
 

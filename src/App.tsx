@@ -96,7 +96,6 @@ function LoginScreen({ onSignedIn }: { onSignedIn: (user: AuthUser) => void }) {
         <button type="submit" disabled={busy}>
           {busy ? 'Signing in…' : 'Sign in'}
         </button>
-        <p className="muted hint">Demo account: demo@jubilant.local / jubilant-demo-pass</p>
       </form>
     </main>
   );
